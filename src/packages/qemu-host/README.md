@@ -50,8 +50,15 @@ The `virgl-video.patch` patch adds the `video-rendernode` device property,
 provides its file descriptor to virglrenderer, and enables the renderer video
 flag. The descriptor remains open until renderer cleanup.
 
-The graphical launcher sets `video-rendernode` to `/dev/dri/renderD128`.
-`MOS_VIDEO_RENDER_NODE` selects another host DRM render node. The host account
+The graphical launcher orders physical PCI GPUs with accessible DRM render
+nodes by PCI address. It selects the second GPU when available and the sole
+GPU otherwise. The selected node supplies `video-rendernode` and the default
+`egl-headless` render node. SDL uses Mesa DRI_PRIME or NVIDIA PRIME render
+offload according to the host driver. Existing PRIME settings take precedence.
+Without an accessible node or an explicit path, QEMU uses its default display
+selection and VirGL video acceleration remains disabled.
+`MOS_VIDEO_RENDER_NODE` selects another host DRM render node. VFIO assignment
+of an Intel SR-IOV VF is independent of this host node. The host account
 must have read and write access to this node. Virglrenderer requires a VA-API driver with video codec support and DRM
 PRIME surface export. Codec capabilities are
 negotiated with the guest through the VirGL2 capability set.
@@ -75,6 +82,8 @@ Graphical consoles synchronize Caps Lock and Num Lock with the host state
 on keyboard focus and before key presses. Guest keyboard LED feedback records
 lock state changes, including initialization by the guest display server.
 Physical lock key events apply each host state transition once.
+Each SDL key press releases any retained left or right Shift key absent
+from the event's modifier mask before dispatching the key to the guest.
 
 Guest configuration and verification commands are documented in
 [FFmpeg Video Acceleration](../ffmpeg/README.md).
@@ -85,23 +94,16 @@ render server and requires host Vulkan development headers and a compatible
 Vulkan driver. The QEMU build selects host system executables before the tools
 prefix so that D-Bus code generation matches the host GLib library.
 
-The `vaapi-surface-export.patch` renderer patch tests YUV420 DRM PRIME surface
-export independently of the driver vendor. Intel iHD and AMD Mesa Gallium
-provide this interface. File descriptors shared by multiple exported planes
-are closed once. Codec capabilities are queried through the host VA-API driver.
+Virglrenderer 1.3.0 accepts Mesa Gallium VA-API drivers for video codecs.
+Intel iHD supports host VA-API but cannot expose these codecs through this
+VirGL implementation.
+
+The VirGL command and fence queues use a 1 ms polling interval while work
+is pending. Empty queues do not rearm the polling timer.
 
 The `blob-ram-cpr.patch` patch limits checkpoint file-descriptor deletion to
 named memory regions. Anonymous blob mappings have no checkpoint name and
 are released without a named-descriptor lookup.
-
-The renderer's `vaapi-encoding-entrypoints.patch` exposes standard and
-low-power slice encoding capabilities. Codec creation selects the standard
-entrypoint when available and otherwise selects the supported low-power
-entrypoint. H.264 and HEVC encoding use the selected host entrypoint.
-
-The renderer's `vaapi-upload-sync.patch` completes OpenGL surface writes
-before the VA-API engine reads the exported encoding input. The synchronization
-applies independently of the host GPU vendor.
 
 `xhci-frame-timeline.patch` interprets isochronous Frame IDs in the nearest
 2048 ms scheduling epoch. The 11-bit Frame ID and the current microframe

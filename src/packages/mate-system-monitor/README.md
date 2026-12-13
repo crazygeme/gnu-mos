@@ -10,3 +10,12 @@ is unavailable. The Memory column therefore uses resident memory and the X
 server resource estimate.
 
 The package applies `proc-map-private-dirty.patch` before configuration.
+
+The Processes page groups cgroup controllers by exact path. Root memberships
+and named hierarchies are omitted. A non-root unified hierarchy is labeled
+`v2`. Paths may contain colons.
+
+The Resources page redraws the CPU, memory and network graphs once per
+configured sample interval. Graph history continues to accumulate while
+another page is visible. The libgtop memory reader accepts `MemShared` when
+`Shmem` is absent and includes `Slab` in cached memory when available.

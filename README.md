@@ -36,7 +36,38 @@ fields and extraction behavior.
 
 Image installation requires `sudo`, `qemu-img`, `sfdisk`, `losetup`, `mkfs.ext3`, `debugfs`, `rsync`, and mount utilities. The console launcher requires the host `qemu-system-x86_64`. Both launch profiles require access to KVM, `ip`, `sysctl`, `iptables`, and `dnsmasq`. Privileged operations use `sudo` to manage loop devices, mounts, and host networking.
 
-The GUI profile builds QEMU 10.2.1 through `qemu-host`, installs it in `.workspace/<arch>/tools/qemu`, and uses that executable for desktop launches. Its SDL refresh path preserves active OpenGL scanout. The desktop launcher uses `virtio-vga-gl` with `-display sdl,gl=on,full-screen=on`. The window starts in borderless desktop fullscreen mode at the host desktop resolution. Relative-pointer movement is forwarded without window scaling, preserving small movements in both windowed and fullscreen modes. `Ctrl+Alt+F` toggles fullscreen mode. The host graphics driver must provide hardware-accelerated OpenGL. An explicit `-display` argument overrides the default display backend and fullscreen setting.
+The GUI profile builds QEMU 10.2.1 through `qemu-host`, installs it in `.workspace/<arch>/tools/qemu`, and uses that executable for desktop launches. Its SDL refresh path preserves active OpenGL scanout. The desktop launcher uses `virtio-vga-gl` with `-display sdl,gl=on,full-screen=off`. The window starts in windowed mode. Relative-pointer movement is forwarded without window scaling, preserving small movements in both windowed and fullscreen modes. `Ctrl+Alt+F` toggles fullscreen mode. The host graphics driver must provide hardware-accelerated OpenGL. An explicit `-display` argument overrides the default display backend and fullscreen setting.
+
+Graphical launches use `virtio-vga-gl` for the display. On x64, the launcher
+can also assign one Intel SR-IOV virtual function (VF) to MOS for rendering.
+The host retains the physical function. The launcher does not create VFs or
+change PCI driver bindings.
+
+| Command | GPU selection |
+| --- | --- |
+| `./lfs run` or `./lfs run --gpu auto` | Assign the first eligible Intel VF. Use virtio alone if none is available. |
+| `./lfs run --gpu virtio` | Skip VF discovery and assignment. |
+| `./lfs run --gpu sriov` | Require VF assignment. Exit before QEMU startup if discovery fails. |
+
+An eligible VF has PCI ID `8086:a788` or `8086:a7aa`, revision `04`, a
+`vfio-pci` binding and an isolated, accessible, viable VFIO group without
+a container. The locked memory limit for an unprivileged account must cover
+guest RAM. Discovery checks the host before launch. QEMU startup errors
+do not trigger a restart. Console launches skip discovery.
+
+MOS uses the Intel VF for `/dev/dri/renderD128` after GuC negotiation and
+successful render and copy submissions. The virtio device supplies
+`/dev/dri/card0` and supplies the render node if VF initialization fails,
+including in forced assignment mode. The VF provides no display or media
+engines. Applications opening the display device directly use virtio.
+
+For VirGL, the launcher orders physical host GPUs by PCI address and selects
+the second GPU with a read/write DRM render node, or the sole available GPU.
+The `Host GPU` startup message identifies the selected PCI address, driver,
+and node. `MOS_VIDEO_RENDER_NODE=/dev/dri/renderD129 ./lfs run` selects a
+specific host node. Host rendering and guest VF assignment are independent.
+The launcher requests PRIME rendering for SDL and supplies the node to
+`egl-headless` unless the display arguments specify a render node.
 
 The launcher provides USB Audio playback using QEMU's SDL audio backend.
 `MOS_AUDIO_BACKEND` selects another backend supported by the configured QEMU
@@ -84,6 +115,8 @@ To build and install the console profile:
 Within each architecture, both profiles share `.workspace/<arch>/sysroot/`, build artifacts, host tools, and `.workspace/<arch>/qemu-hd/lfs.img`. The console build excludes packages marked with the `gui` profile; it does not remove GUI files already installed in the shared sysroot. `setup --no-gui` reformats the image partition and selects runlevel 3. Files stored only in that image partition are removed.
 
 `./lfs run` boots the installed image configuration. Its `--no-gui` option does not change the image's runlevel or disable the QEMU display. The GRUB entry **LFS on MOS (console)** selects runlevel 3 independently of the configured default.
+
+ISO packaging and runtime constraints are described in [Live ISO Packaging](docs/live-iso.md). Physical platform interfaces are described in [Target hardware](docs/target-hardware.md).
 
 ### Architecture selection
 
@@ -135,6 +168,7 @@ already present, and uses filename completion for QEMU arguments after
 | `./lfs build --all --rebuild` | Delete all completion markers and build all pending packages in manifest order. |
 | `./lfs setup` | Copy system configuration, run postscripts for completed packages, and install the sysroot into the image. |
 | `./lfs run` | Boot the image with QEMU and configure host networking for the session. |
+| `./lfs iso [-o FILE] [--no-gui] [--sysroot-kernel]` | Package the installed x64 image as a BIOS/UEFI live ISO. |
 
 Before compilation, builds fetch and validate sources for all packages to be built, using four concurrent download workers. Compilation starts only after all source preparation succeeds. The default command prepares the next pending package; `--all` and `--no-gui` prepare all pending packages in their selected profile. Cached sources are reused. Interactive terminals display each active download on a separate progress line and retain completion or failure messages. Redirected output records download start and completion or failure on separate lines. Git clone output is recorded in `.workspace/<arch>/logs/<package>-download.log`. Each package defines a positive integer build version in `src/packages/<package>/version`, independently of the upstream software version in `package.json`. Completion artifacts record this build version in their JSON `version` field. Both `status` and `build` consider a package built when its completion version is at least its configured build version. A missing artifact or an older completion version requires compilation. An existing artifact without a `version` field, including an empty artifact, is assigned the configured build version and remains built. Changes requiring recompilation must increment the affected package's build version. `--rebuild` deletes all `*.done` files recursively under `.workspace/<arch>/artifacts/` without prompting, then follows the normal build flow. The deletion preserves all other files. Normal package selection and stopping rules apply: the default builds one package, `--all` builds all pending packages, and `--no-gui` builds all pending console packages. All completion markers for the selected architecture are deleted even when `--no-gui` is selected.
 
@@ -312,7 +346,7 @@ Xorg uses the modesetting driver with glamor and the Mesa VirGL driver. QEMU sup
 
 The desktop provides `glxinfo`, `glxgears`, `eglinfo`, and `mos-gpu-info`. A zero video-memory value means that the queried capacity is unavailable when VirGL does not expose the corresponding host capability; it is not a measurement of allocated graphics memory. `mos-gpu-info` checks direct rendering and the renderer string. Shared graphics buffers use implicit synchronization between VirGL contexts.
 
-System configuration resides in `src/sysroot/` and package `postscript.py` files. `./lfs setup` applies these files and postscripts before copying the sysroot into the image. Package postscripts configure services, desktop resources, and installation permissions.
+System configuration resides in `src/sysroot/` and package `postscript.py` files. `./lfs setup` applies these files and postscripts before copying the sysroot into the image. Package postscripts configure services, desktop resources, and installation permissions. Image copying preserves symbolic links, hard links, ownership, and permissions. Destination entries with conflicting types are replaced, including nonempty directories replaced by symbolic links. Other files present only in the image are retained unless the partition is reformatted.
 
 System logs are stored in `/var/log/messages`, `/var/log/auth.log`, and `/var/log/kern.log`. Display-manager diagnostics are stored in `/var/log/xdm.log`, and desktop session output is appended to `~/.xsession-errors`.
 

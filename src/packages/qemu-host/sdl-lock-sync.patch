@@ -45,12 +45,21 @@
  void sdl2_process_key(struct sdl2_console *scon,
                        SDL_KeyboardEvent *ev)
  {
-@@ -39,6 +77,15 @@
+@@ -39,6 +77,24 @@
          return;
      }
      qcode = qemu_input_map_usb_to_qcode[ev->keysym.scancode];
 +    if (qemu_console_is_graphic(con)) {
 +        if (ev->type == SDL_KEYDOWN) {
++            /* A release can be lost while the SDL window changes focus. */
++            if (!(ev->keysym.mod & KMOD_LSHIFT) &&
++                qkbd_state_key_get(scon->kbd, Q_KEY_CODE_SHIFT)) {
++                qkbd_state_key_event(scon->kbd, Q_KEY_CODE_SHIFT, false);
++            }
++            if (!(ev->keysym.mod & KMOD_RSHIFT) &&
++                qkbd_state_key_get(scon->kbd, Q_KEY_CODE_SHIFT_R)) {
++                qkbd_state_key_event(scon->kbd, Q_KEY_CODE_SHIFT_R, false);
++            }
 +            sdl2_sync_locks(scon, ev->keysym.mod);
 +        }
 +        /* Lock transitions are delivered by synchronization exactly once. */

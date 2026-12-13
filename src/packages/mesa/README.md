@@ -1,9 +1,16 @@
 # Mesa Build and Diagnostics
 
-Mesa 25.1.9 is cross-compiled with the VirGL Gallium driver, OpenGL, EGL,
-VA-API, and the Venus Vulkan driver. All video codecs are enabled. The VA-API frontend depends
-on the guest libva package. Available hardware codec profiles are supplied
-by the host renderer.
+Mesa 25.1.9 is cross-compiled with the VirGL and Iris Gallium drivers, OpenGL,
+EGL, VA-API, and the Venus and ANV Vulkan drivers. All video codecs are enabled.
+The VA-API frontend depends on the guest libva package. Intel VA-API uses the
+separate intel-media-driver package. Available acceleration and codec profiles
+depend on the kernel GPU driver and the selected userspace backend.
+
+The mesa-shader-tools package builds native `mesa_clc` and `vtn_bindgen2` from
+Mesa 25.1.9. The target build uses those tools for internal shader generation.
+The native compiler depends on LLVM and Clang 19, libclc 19, the LLVM/SPIR-V
+translator, and SPIR-V Tools. LLVM is not linked into the target Iris and ANV
+drivers.
 
 The build uses native Python 3.13.7 from
 `.workspace/<arch>/tools/bin/python3` for source generation. The NIR algebraic

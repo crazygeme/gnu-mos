@@ -15,27 +15,17 @@ source = archive_source(
     "mate-system-monitor-1.28.1.tar.xz",
     "mate-system-monitor-1.28.1",
 )
-subprocess.run(
-    [
-        "patch",
-        "-p1",
-        "--forward",
-        "--batch",
-        "-i",
-        str(Path(__file__).with_name("proc-map-private-dirty.patch").resolve()),
-    ],
-    cwd=source,
-    check=True,
-)
-
-subprocess.run(
-    [
-        "patch", "-p1", "--forward", "--batch", "-i",
-        str(Path(__file__).with_name("cgroup-unified-root.patch").resolve()),
-    ],
-    cwd=source,
-    check=True,
-)
+for patch_name in (
+    "proc-map-private-dirty.patch",
+    "cgroup-membership.patch",
+    "graph-refresh.patch",
+):
+    patch = Path(__file__).with_name(patch_name).resolve()
+    subprocess.run(
+        ["patch", "-p1", "--forward", "--batch", "-i", str(patch)],
+        cwd=source,
+        check=True,
+    )
 
 configure_make_install(
     source,

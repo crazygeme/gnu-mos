@@ -7,6 +7,8 @@ import hashlib
 import json
 import os
 import re
+import resource
+import struct
 import shutil
 import subprocess
 import sys
@@ -29,6 +31,9 @@ BASE_WORK = WORK
 ARCH = "x64"
 TARGETS = {"x86": "i686-lfs-linux-gnu", "x64": "x86_64-lfs-linux-gnu"}
 NO_GUI = False
+PCI_SYSFS = Path("/sys/bus/pci/devices")
+VFIO_DEV = Path("/dev/vfio")
+DRI_DEV = Path("/dev/dri")
 USB_SYSFS = Path("/sys/bus/usb/devices")
 TTY = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
 RESET = "\033[0m" if TTY else ""
@@ -632,8 +637,11 @@ def setup(no_gui: bool = False) -> None:
     create_image()
 
 
+def sync_image_sysroot(mountpoint: Path) -> None:
+    sudo_run("rsync", "-aHAX", "--force", str(SYSROOT) + "/", str(mountpoint) + "/")
+
+
 def create_image() -> None:
-    image_root = SYSROOT
     grub_install = SYSROOT / "usr/sbin/grub-install"
     grub_modules = SYSROOT / "usr/lib/grub/i386-pc"
     grub_env = os.environ.copy()
@@ -699,7 +707,7 @@ def create_image() -> None:
             sudo_run("mkfs.ext3", "-F", partition)
         sudo_run("mount", partition, str(mountpoint))
         mounted = True
-        sudo_run("rsync", "-aHAX", "--force", str(image_root) + "/", str(mountpoint) + "/")
+        sync_image_sysroot(mountpoint)
         command = [
             str(grub_install),
             "--target=i386-pc",
@@ -717,6 +725,305 @@ def create_image() -> None:
             sudo_run("umount", str(mountpoint))
         subprocess.run(["sudo", "losetup", "-d", partition], check=False)
         subprocess.run(["sudo", "losetup", "-d", loop], check=False)
+
+
+LIVE_BLOCK_SIZE = 65536
+
+
+def pack_live_root(source: Path, output: Path) -> None:
+    """Encode independent LZ4 blocks for the MOS live-root block device."""
+    import ctypes
+    import ctypes.util
+    import struct
+    import zlib
+
+    library = ctypes.util.find_library("lz4")
+    if not library:
+        raise SystemExit("ISO creation requires liblz4 (Debian/Ubuntu: liblz4-1)")
+    lz4 = ctypes.CDLL(library)
+    lz4.LZ4_compress_HC.argtypes = (
+        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.c_int, ctypes.c_int
+    )
+    lz4.LZ4_compress_HC.restype = ctypes.c_int
+    size = source.stat().st_size
+    count = (size + LIVE_BLOCK_SIZE - 1) // LIVE_BLOCK_SIZE
+    if not size or size % 512 or count > 1048576:
+        raise SystemExit("live root requires a sector-aligned image of at most 64 GiB")
+    zero_block = b"\0" * LIVE_BLOCK_SIZE
+    zero_header = struct.pack("<II", 0, zlib.adler32(zero_block))
+    batch_blocks = 32
+    workers = min(12, os.cpu_count() or 1)
+
+    def encode_batch(batch: bytes) -> bytes:
+        compressed = ctypes.create_string_buffer(LIVE_BLOCK_SIZE)
+        encoded = bytearray()
+        for start in range(0, len(batch), LIVE_BLOCK_SIZE):
+            data = batch[start:start + LIVE_BLOCK_SIZE].ljust(LIVE_BLOCK_SIZE, b"\0")
+            if data == zero_block:
+                encoded.extend(zero_header)
+                continue
+            length = lz4.LZ4_compress_HC(data, compressed, LIVE_BLOCK_SIZE, LIVE_BLOCK_SIZE, 9)
+            payload = compressed[:length] if length else data
+            encoded.extend(struct.pack("<II", len(payload), zlib.adler32(data)))
+            encoded.extend(payload)
+        return bytes(encoded)
+
+    with source.open("rb") as src, output.open("wb") as dst, ThreadPoolExecutor(workers) as pool:
+        dst.write(struct.pack("<8sQII", b"MOSRAM1\0", size, LIVE_BLOCK_SIZE, count))
+        # Bound outstanding input and preserve the disk order of completed batches.
+        while src.tell() < size:
+            pending = []
+            for _ in range(workers * 2):
+                expected = min(batch_blocks * LIVE_BLOCK_SIZE, size - src.tell())
+                if not expected:
+                    break
+                batch = src.read(expected)
+                if len(batch) != expected:
+                    raise SystemExit("live root image was truncated during packing")
+                pending.append(pool.submit(encode_batch, batch))
+            for future in pending:
+                dst.write(future.result())
+                if dst.tell() > 3 * 1024**3:
+                    raise SystemExit("compressed live root exceeds the 3 GiB Multiboot limit")
+            progress("pack live root", src.tell(), size)
+    print()
+
+
+def clean_live_root(root_image: Path) -> None:
+    """Reset home and temporary directories on the offline ISO copy."""
+    def debugfs(commands: list[str], write: bool = False) -> str:
+        result = subprocess.run(
+            ["debugfs", *(["-w"] if write else []), "-f", "-", str(root_image)],
+            input="".join(line + "\n" for line in commands), text=True,
+            capture_output=True, check=True, env={**os.environ, "LC_ALL": "C"},
+        )
+        errors = [s for s in result.stderr.splitlines() if not s.startswith("debugfs ")]
+        if errors:
+            raise SystemExit(f"live root directory operation failed: {errors[0]}")
+        return result.stdout
+
+    def quote(value: str) -> str:
+        if not value or any(c in value for c in '"\\\r\n'):
+            raise SystemExit("unsupported debugfs filename in live root")
+        return f'"{value}"'
+
+    # Walk real directory inodes in batches. A symbolic link is removed as a
+    # directory entry, and its target is never traversed.
+    pending = {2: "/"}
+    seen = set()
+    commands = []
+    remove_dirs = []
+    while pending:
+        parents, pending = pending, {}
+        seen.update(parents)
+        listing = debugfs([f"ls -p <{ino}>" for ino in parents])
+        parent = None
+        for line in listing.splitlines():
+            if not line or line.startswith("debugfs: "):
+                continue
+            fields = line.split("/")
+            if len(fields) != 8 or not fields[1].isdigit():
+                raise SystemExit("invalid debugfs directory listing in live root")
+            ino, name = int(fields[1]), fields[5]
+            if not ino or name == "..":
+                continue
+            if name == ".":
+                parent = ino
+                continue
+            if parent not in parents:
+                raise SystemExit("invalid live root directory inode")
+            if parent == 2 and name not in ("tmp", "home"):
+                continue
+            path = parents[parent].rstrip("/") + "/" + name
+            directory = int(fields[2], 8) & 0o170000 == 0o040000
+            if parent == 2 and not directory:
+                raise SystemExit(f"live root requires a directory at {path}")
+            if directory:
+                if ino in seen or ino in pending:
+                    raise SystemExit("duplicate directory in live root")
+                pending[ino] = path
+                if parent != 2 and path not in ("/tmp/.X11-unix", "/tmp/.ICE-unix"):
+                    remove_dirs.append((parent, name))
+            else:
+                commands.extend([f"cd <{parent}>", f"rm {quote(name)}"])
+    for parent, name in reversed(remove_dirs):
+        commands.extend([f"cd <{parent}>", f"rmdir {quote(name)}"])
+    commands.append("cd /")
+    template = ROOT / "src/sysroot/home"
+    for source in sorted(template.rglob("*")):
+        target = quote("/home/" + source.relative_to(template).as_posix())
+        if source.is_symlink():
+            commands.append(f"symlink {target} {quote(os.readlink(source))}")
+        elif source.is_dir():
+            commands.append(f"mkdir {target}")
+        elif source.is_file():
+            commands.append(f"write {quote(str(source))} {target}")
+        else:
+            raise SystemExit(f"unsupported live home entry: {source}")
+        stat = source.lstat()
+        for field, value in (("uid", stat.st_uid), ("gid", stat.st_gid), ("mode", stat.st_mode)):
+            commands.append(f"set_inode_field {target} {field} {value}")
+    debugfs(commands, write=True)
+
+
+LIVE_PART_SIZE = 512 * 1024**2
+
+
+def split_live_root(image: Path) -> int:
+    """Keep each Multiboot transfer within the GRUB BIOS file size range."""
+    size = image.stat().st_size
+    count = (size + LIVE_PART_SIZE - 1) // LIVE_PART_SIZE
+    if not 1 <= count <= 6:
+        raise SystemExit("invalid packed live root size")
+    if count > 1:
+        with image.open("r+b") as source:
+            source.seek(LIVE_PART_SIZE)
+            for index in range(1, count):
+                remaining = min(LIVE_PART_SIZE, size - source.tell())
+                with image.with_name(f"{image.name}.{index}").open("xb") as part:
+                    while remaining:
+                        chunk = source.read(min(remaining, 1024**2))
+                        if not chunk:
+                            raise SystemExit("packed live root was truncated during splitting")
+                        part.write(chunk)
+                        remaining -= len(chunk)
+            source.truncate(LIVE_PART_SIZE)
+    return count
+
+
+def iso_grub_config(console: bool, parts: int = 1) -> str:
+    modules = "".join(
+        f"    module --nounzip /boot/mos-root.lz4{'.' + str(i) if i else ''} mos-root\n"
+        for i in range(parts)
+    )
+    entries = [("GNU/MOS", "3" if console else ""),
+               ("GNU/MOS (console)", "3"), ("GNU/MOS (debug)", "verbose=2")]
+    config = """set timeout=5
+set default=0
+insmod all_video
+set gfxmode=auto
+set gfxpayload=keep
+"""
+    for title, arguments in entries:
+        config += (
+            f"menuentry '{title}' {{\n"
+            "    search --no-floppy --file --set=root /boot/mos-root.lz4\n"
+            f"    multiboot /boot/kernel root=mosram0 {arguments}\n"
+            f"{modules}"
+            "    boot\n}\n"
+        )
+    return config
+
+
+def create_iso(output: Path | None = None, console: bool = False, *, sysroot_kernel: bool = False) -> None:
+    """Package the installed disk into a BIOS and x86-64 UEFI live ISO."""
+    if ARCH != "x64":
+        raise SystemExit("live ISO creation requires --arch x64")
+    if not IMAGE.is_file():
+        raise SystemExit(f"installed image missing: {IMAGE}; run ./lfs setup")
+    for command in ("grub-mkrescue", "xorriso", "mcopy", "sfdisk", "qemu-img", "debugfs",
+                    "e2fsck", "losetup", "zerofree"):
+        if not shutil.which(command):
+            raise SystemExit(f"ISO creation requires host command: {command}")
+    for platform in ("i386-pc", "x86_64-efi"):
+        if not (Path("/usr/lib/grub") / platform / "modinfo.sh").is_file():
+            raise SystemExit(
+                f"host GRUB modules missing: {platform}; install grub-pc-bin and grub-efi-amd64-bin"
+            )
+    output = (output or WORK / "gnu-mos-x64.iso").expanduser().resolve()
+    if output.exists():
+        raise SystemExit(f"output already exists: {output}")
+    if output.suffix.lower() != ".iso":
+        raise SystemExit("ISO output must use the .iso extension")
+    attached = subprocess.check_output(
+        ["losetup", "--associated", str(IMAGE.resolve())], text=True
+    )
+    if attached.strip():
+        raise SystemExit("ISO creation requires an image without attached loop devices")
+    table = json.loads(subprocess.check_output(
+        ["sfdisk", "--json", str(IMAGE)], text=True
+    ))["partitiontable"]
+    partitions = table.get("partitions", [])
+    if len(partitions) != 1:
+        raise SystemExit("ISO creation requires one installed image partition")
+    sector_size = table.get("sectorsize", 512)
+    offset = partitions[0]["start"] * sector_size
+    size = partitions[0]["size"] * sector_size
+    if offset < 512 or size < 1024 or offset + size > IMAGE.stat().st_size:
+        raise SystemExit("installed image partition is outside the image")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    # The output is published only after xorriso validates both boot entries.
+    with tempfile.TemporaryDirectory(prefix="lfs-iso-", dir=output.parent) as name:
+        stage = Path(name)
+        root_image = stage / "root.ext3"
+        tree = stage / "iso"
+        boot = tree / "boot"
+        (boot / "grub").mkdir(parents=True)
+        image_stat = IMAGE.stat()
+        partition_source = {"driver": "raw", "offset": offset, "size": size,
+                            "file": {"driver": "file", "filename": str(IMAGE.resolve())}}
+        run("qemu-img", "convert", "-p", "-O", "raw",
+            "json:" + json.dumps(partition_source), str(root_image))
+        current_stat = IMAGE.stat()
+        if (image_stat.st_ino, image_stat.st_size, image_stat.st_mtime_ns) != (
+            current_stat.st_ino, current_stat.st_size, current_stat.st_mtime_ns
+        ):
+            raise SystemExit("installed image changed during ISO extraction")
+        try:
+            run("e2fsck", "-f", "-y", str(root_image))
+        except subprocess.CalledProcessError as error:
+            # Codes 1 and 2 report corrected filesystems, with bit 2 denoting
+            # a reboot requirement that does not apply to an offline copy.
+            if error.returncode not in (1, 2, 3):
+                raise
+        kernel = boot / "kernel"
+        # debugfs command quoting is independent of shell quoting.
+        if any(c in str(kernel) for c in ('"', "\\", "\n", "\r")):
+            raise SystemExit("ISO staging path contains unsupported debugfs characters")
+        if sysroot_kernel:
+            shutil.copy(SYSROOT / "boot/kernel", kernel)
+            run("debugfs", "-w", "-R", "rm /boot/kernel", str(root_image))
+            run("debugfs", "-w", "-R", f'write "{kernel}" /boot/kernel', str(root_image))
+            kernel.unlink()
+        run("debugfs", "-R", f'dump /boot/kernel "{kernel}"', str(root_image))
+        if not kernel.is_file() or not kernel.stat().st_size:
+            raise SystemExit("installed image does not contain /boot/kernel")
+        if sysroot_kernel and kernel.read_bytes() != (SYSROOT / "boot/kernel").read_bytes():
+            raise SystemExit("ISO kernel installation failed")
+        if b"live-root: mosram0 bytes=%llu compressed=%llu parts=%u" not in kernel.read_bytes():
+            raise SystemExit("kernel lacks segmented live-root support. Build MOS and use ./lfs iso --sysroot-kernel")
+        live_fstab = stage / "fstab"
+        shutil.copyfile(ROOT / "src/sysroot/etc/mos-live/fstab", live_fstab)
+        if any(c in str(live_fstab) for c in ('"', "\\", "\n", "\r")):
+            raise SystemExit("ISO staging path contains unsupported debugfs characters")
+        run("debugfs", "-w", "-R", "rm /etc/fstab", str(root_image))
+        run("debugfs", "-w", "-R", f'write "{live_fstab}" /etc/fstab', str(root_image))
+        extracted_fstab = stage / "check-fstab"
+        run("debugfs", "-R", f'dump /etc/fstab "{extracted_fstab}"', str(root_image))
+        if not extracted_fstab.is_file() or extracted_fstab.read_bytes() != live_fstab.read_bytes():
+            raise SystemExit("ISO live root fstab installation failed")
+        clean_live_root(root_image)
+        run("e2fsck", "-f", "-n", str(root_image))
+        run("zerofree", str(root_image))
+        pack_live_root(root_image, boot / "mos-root.lz4")
+        root_image.unlink()
+        parts = split_live_root(boot / "mos-root.lz4")
+        (boot / "grub/grub.cfg").write_text(iso_grub_config(console, parts))
+        (boot / "grub/loopback.cfg").write_text("configfile /boot/grub/grub.cfg\n")
+        candidate = stage / "gnu-mos.iso"
+        run("grub-mkrescue", "--locales=", "--fonts=", "-o", str(candidate),
+            str(tree), "-volid", "GNU_MOS")
+        report = subprocess.check_output(
+            ["xorriso", "-indev", str(candidate), "-report_el_torito", "plain"],
+            stderr=subprocess.STDOUT, text=True,
+        )
+        if not re.search(r"El Torito boot img\s*:\s*\d+\s+BIOS\s+y", report) or not re.search(
+            r"El Torito boot img\s*:\s*\d+\s+UEFI\s+y", report
+        ):
+            raise SystemExit("ISO requires bootable BIOS and UEFI El Torito entries")
+        # Hard-link publication refuses an output created concurrently.
+        os.link(candidate, output)
+    print(f"ISO: {output}")
 
 
 def qemu_usb_image() -> Path | None:
@@ -792,7 +1099,120 @@ def qemu_camera_access(camera: tuple[str, Path] | None):
             sudo_run("setfacl", "--restore=" + backup.name)
 
 
-def qemu(extra: list[str]) -> None:
+def check_vfio_group(vf: Path, memory: str) -> None:
+    group = (vf / "iommu_group").resolve(strict=True)
+    if not group.name.isdecimal() or {p.name for p in (group / "devices").iterdir()} != {vf.name}:
+        raise ValueError("VF requires an isolated IOMMU group")
+    # Linux VFIO_GROUP_GET_STATUS reports viability and container ownership.
+    status = bytearray(struct.pack("II", 8, 0))
+    with (VFIO_DEV / "vfio").open("r+b", buffering=0), \
+         (VFIO_DEV / group.name).open("r+b", buffering=0) as device:
+        fcntl.ioctl(device.fileno(), 0x3B67, status)
+    _, flags = struct.unpack("II", status)
+    if (flags & 3) != 1:
+        raise ValueError("VFIO group unavailable or already assigned")
+    limit = resource.getrlimit(resource.RLIMIT_MEMLOCK)[0]
+    if os.geteuid() and limit != resource.RLIM_INFINITY and limit < int(memory) * 1024 * 1024:
+        raise ValueError("locked memory limit below guest RAM")
+
+
+def sriov_vf(memory: str) -> tuple[str | None, str]:
+    """Select an isolated Intel VF already reserved for PCI assignment."""
+    if ARCH != "x64":
+        return None, "MOS Intel VF support requires x64"
+    reasons = []
+    for pf in sorted(PCI_SYSFS.glob("*")):
+        try:
+            if not (pf / "sriov_totalvfs").exists():
+                continue
+            if int((pf / "class").read_text(), 16) >> 16 != 3:
+                continue
+            total = int((pf / "sriov_totalvfs").read_text())
+            if total <= 0:
+                continue
+            enabled = int((pf / "sriov_numvfs").read_text())
+            if not 0 < enabled <= total:
+                reasons.append(f"{pf.name} has {enabled} of {total} VFs enabled")
+                continue
+        except (OSError, ValueError) as error:
+            reasons.append(f"{pf.name} SR-IOV query failed ({error})")
+            continue
+        links = sorted(pf.glob("virtfn[0-9]*"))
+        if not links:
+            reasons.append(f"{pf.name} has no VF links")
+        for link in links:
+            try:
+                vf = link.resolve(strict=True)
+                if vf.samefile(pf) or not (vf / "physfn").samefile(pf):
+                    raise ValueError("invalid physical function link")
+                if (int((vf / "vendor").read_text(), 16) != 0x8086 or
+                        int((vf / "class").read_text(), 16) >> 16 != 3 or
+                        int((vf / "device").read_text(), 16) not in (0xa788, 0xa7aa) or
+                        int((vf / "revision").read_text(), 16) != 4):
+                    raise ValueError("unsupported MOS Intel VF")
+                if (vf / "driver").resolve(strict=True).name != "vfio-pci":
+                    raise ValueError("VF is not bound to vfio-pci")
+                check_vfio_group(vf, memory)
+                return vf.name, ""
+            except (OSError, ValueError, RuntimeError) as error:
+                reasons.append(f"{pf.name}/{link.name} ({error})")
+    return None, ", ".join(reasons) or "no SR-IOV display controller detected"
+
+
+def host_render_node(env: dict[str, str]) -> str | None:
+    """Select one accessible DRM render node per physical PCI GPU."""
+    override = env.get("MOS_VIDEO_RENDER_NODE")
+    candidates = []
+    for pci in sorted(PCI_SYSFS.glob("*")):
+        try:
+            if (pci / "physfn").exists() or int((pci / "class").read_text(), 16) >> 16 != 3:
+                continue
+        except (ValueError, OSError):
+            continue
+        for entry in sorted((pci / "drm").glob("renderD[0-9]*")):
+            node = DRI_DEV / entry.name
+            try:
+                if override and not node.samefile(override):
+                    continue
+                with node.open("r+b", buffering=0):
+                    candidates.append((pci, node))
+                break
+            except OSError:
+                continue
+    if not candidates:
+        return override or None
+
+    pci, node = candidates[1] if len(candidates) > 1 else candidates[0]
+    driver = (pci / "driver").resolve().name
+    if driver == "nvidia":
+        env.setdefault("__NV_PRIME_RENDER_OFFLOAD", "1")
+        env.setdefault("__GLX_VENDOR_LIBRARY_NAME", "nvidia")
+    else:
+        env.setdefault("DRI_PRIME", "pci-" + re.sub(r"[:.]", "_", pci.name))
+    print(f"Host GPU: {pci.name} ({driver}, {node})", file=sys.stderr)
+    return override or str(node)
+
+
+def qemu_gpu(gpu: str, memory: str, rendernode: str | None = None) -> list[str]:
+    # Virtio supplies scanout and the guest fallback if GuC negotiation fails.
+    device = "virtio-vga-gl,hostmem=256M,blob=true,venus=true"
+    if rendernode:
+        device += ",video-rendernode=" + rendernode
+    args = ["-vga", "none", "-device", device]
+    if gpu == "virtio":
+        return args
+    vf, reason = sriov_vf(memory)
+    if vf is None:
+        if gpu == "sriov":
+            raise SystemExit(f"SR-IOV unavailable: {reason}")
+        print(f"GPU: virtio ({reason})", file=sys.stderr)
+        return args
+    print(f"GPU: Intel SR-IOV VF {vf} with virtio display", file=sys.stderr)
+    args.extend(["-device", f"vfio-pci,host={vf},x-igd-legacy-mode=off,x-igd-opregion=off"])
+    return args
+
+
+def qemu(extra: list[str], gpu: str = "auto") -> None:
     if not IMAGE.exists():
         raise SystemExit("run requires ./lfs setup")
     serial = "file:" + str(WORK / "krn.log")
@@ -803,6 +1223,17 @@ def qemu(extra: list[str]) -> None:
         raise SystemExit(
             "desktop QEMU is missing; run ./lfs build --all to build qemu-host"
         )
+    env = os.environ.copy()
+    if NO_GUI and gpu != "auto":
+        raise SystemExit("--gpu virtio and --gpu sriov require graphical mode")
+    if not NO_GUI:
+        rendernode = host_render_node(env)
+        gpu_args = qemu_gpu(gpu, memory, rendernode)
+        for index, option in enumerate(qemu_extra[:-1]):
+            display = qemu_extra[index + 1]
+            if (rendernode and option == "-display" and display.split(",")[0] == "egl-headless"
+                    and "rendernode=" not in display):
+                qemu_extra[index + 1] += ",rendernode=" + rendernode
     usb_image = qemu_usb_image()
     camera = qemu_camera()
     command = [
@@ -851,11 +1282,7 @@ def qemu(extra: list[str]) -> None:
             ]
         )
     if not NO_GUI:
-        rendernode = os.environ.get("MOS_VIDEO_RENDER_NODE", "/dev/dri/renderD128")
-        command.extend([
-            "-vga", "none", "-device",
-            "virtio-vga-gl,hostmem=256M,blob=true,venus=true,video-rendernode=" + rendernode,
-        ])
+        command.extend(gpu_args)
         if "-display" not in qemu_extra:
             command.extend(["-display", "sdl,gl=on,full-screen=off"])
     if not NO_GUI:
@@ -865,7 +1292,6 @@ def qemu(extra: list[str]) -> None:
         ])
     command.extend(["-serial", serial])
     command.extend(qemu_extra)
-    env = os.environ.copy()
     if not NO_GUI:
         # VirGL video imports host VA surfaces through EGL images.
         env["SDL_VIDEO_X11_FORCE_EGL"] = "1"
@@ -1012,6 +1438,11 @@ def main(argv: list[str]) -> int:
     setup_parser.add_argument(
         "--no-gui", action="store_true", help="install the console system image"
     )
+    iso_parser = commands.add_parser("iso", help="package the installed x64 system as a BIOS/UEFI live ISO")
+    iso_parser.add_argument("-o", "--output", type=Path, help="output .iso path")
+    iso_parser.add_argument("--sysroot-kernel", action="store_true",
+                            help="install the built x64 kernel in the ISO copy")
+    iso_parser.add_argument("--no-gui", action="store_true", help="select console boot by default")
     build_parser = commands.add_parser(
         "build", help="fetch and build packages in order"
     )
@@ -1038,6 +1469,10 @@ def main(argv: list[str]) -> int:
         "--no-gui", action="store_true", help="boot the console system image"
     )
     run_parser.add_argument(
+        "--gpu", choices=("auto", "virtio", "sriov"), default="auto",
+        help="select native Intel VF or virtio rendering (default: auto)",
+    )
+    run_parser.add_argument(
         "args",
         nargs=argparse.REMAINDER,
         help="additional QEMU arguments",
@@ -1054,7 +1489,7 @@ def main(argv: list[str]) -> int:
         default="x64",
         help="target architecture (default: x64)",
     )
-    for command_parser in (setup_parser, build_parser, run_parser, status_parser):
+    for command_parser in (setup_parser, build_parser, run_parser, status_parser, iso_parser):
         command_parser.add_argument(
             "--arch",
             choices=TARGETS,
@@ -1065,10 +1500,12 @@ def main(argv: list[str]) -> int:
     select_workspace(getattr(ns, "no_gui", False), ns.arch)
     if ns.command == "setup":
         setup(ns.no_gui)
+    elif ns.command == "iso":
+        create_iso(ns.output, ns.no_gui, sysroot_kernel=ns.sysroot_kernel)
     elif ns.command == "build":
         build(ns.all_mode, ns.rebuild_mode, ns.no_gui)
     elif ns.command == "run":
-        qemu(ns.args[1:] if ns.args[:1] == ["--"] else ns.args)
+        qemu(ns.args[1:] if ns.args[:1] == ["--"] else ns.args, gpu=ns.gpu)
     elif ns.command in ("status", "stats"):
         status(ns.no_gui)
     return 0

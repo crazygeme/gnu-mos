@@ -1,0 +1,22 @@
+--- a/src/load-graph.cpp
++++ b/src/load-graph.cpp
+@@ -685,7 +685,7 @@
+     draw_width(0),
+     draw_height(0),
+     render_counter(0),
+-    frames_per_unit(10), // this will be changed but needs initialising
++    frames_per_unit(1), // Draw each sample once at the configured interval.
+     graph_dely(0),
+     real_draw_height(0),
+     graph_delx(0.0),
+@@ -699,10 +699,6 @@
+     swap_color_picker(NULL)
+ {
+     LoadGraph * const graph = this;
+-
+-    // FIXME:
+-    // on configure, graph->frames_per_unit = graph->draw_width/(LoadGraph::NUM_POINTS);
+-    // knock FRAMES down to 5 until cairo gets faster
+ 
+     switch (type) {
+     case LOAD_GRAPH_CPU:

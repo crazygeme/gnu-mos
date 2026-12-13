@@ -1,0 +1,14 @@
+{
+  "name": "intel-gmmlib",
+  "version": "22.8.2",
+  "order": 137.5,
+  "source": "archive",
+  "url": "https://codeload.github.com/intel/gmmlib/tar.gz/refs/tags/intel-gmmlib-{version}",
+  "archive": "intel-gmmlib-22.8.2.tar.gz",
+  "sha256": "2e43e538a002574f45d480a24e02297c960963dc7914b7328791d9836832ff43",
+  "artifact": "artifacts/intel-gmmlib.done",
+  "architectures": ["x64"],
+  "profiles": ["gui"],
+  "host-packages": {"apt": ["cmake"]},
+  "dependencies": ["gcc-target"]
+}

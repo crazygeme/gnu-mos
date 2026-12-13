@@ -74,6 +74,7 @@ for patch_name in (
     "sdl-keyboard-release.patch",
     "sdl-text-input.patch",
     "sdl-lock-sync.patch",
+    "virgl-fence-poll.patch",
     "virgl-video.patch",
     "blob-ram-cpr.patch",
     "xhci-frame-timeline.patch",

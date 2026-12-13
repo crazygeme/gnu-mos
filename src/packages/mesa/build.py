@@ -12,10 +12,11 @@ meson_install(
     (
         "--libdir=lib",
         "-Dplatforms=x11",
-        "-Dgallium-drivers=virgl",
+        "-Dgallium-drivers=virgl,iris",
         "-Dgallium-va=enabled",
         "-Dvideo-codecs=all",
-        "-Dvulkan-drivers=virtio",
+        "-Dvulkan-drivers=virtio,intel",
+        "-Dmesa-clc=system",
         "-Dglx=dri",
         "-Degl=enabled",
         "-Dgbm=enabled",

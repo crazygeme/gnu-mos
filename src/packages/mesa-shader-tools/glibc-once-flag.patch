@@ -1,0 +1,25 @@
+--- a/src/c11/threads.h
++++ b/src/c11/threads.h
+@@ -118,8 +118,10 @@
+ typedef pthread_t       thrd_t;
+ typedef pthread_key_t   tss_t;
+ typedef pthread_mutex_t mtx_t;
++#  ifndef __once_flag_defined
+ typedef pthread_once_t  once_flag;
+ #  define ONCE_FLAG_INIT PTHREAD_ONCE_INIT
++#  endif
+ #  ifdef PTHREAD_DESTRUCTOR_ITERATIONS
+ #    define TSS_DTOR_ITERATIONS PTHREAD_DESTRUCTOR_ITERATIONS
+ #  else
+--- a/src/c11/impl/threads_posix.c
++++ b/src/c11/impl/threads_posix.c
+@@ -49,7 +49,8 @@
+ void
+ call_once(once_flag *flag, void (*func)(void))
+ {
+-    pthread_once(flag, func);
++    _Static_assert(sizeof(once_flag) == sizeof(pthread_once_t), "once_flag storage");
++    pthread_once((pthread_once_t *)flag, func);
+ }
+ 
+ 

@@ -24,6 +24,10 @@
     "libva",
     "vulkan-loader",
     "expat",
-    "spirv-headers"
+    "spirv-headers",
+    "mesa-shader-tools",
+    "libudev",
+    "xcb-util-keysyms",
+    "zlib"
   ]
 }

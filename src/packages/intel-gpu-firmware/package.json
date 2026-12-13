@@ -1,0 +1,13 @@
+{
+  "name": "intel-gpu-firmware",
+  "version": "20260319.git217ca6e4-0ubuntu2.1",
+  "order": 89,
+  "source": "deb",
+  "deb-package": "linux-firmware-intel-graphics",
+  "url": "https://mirrors.aliyun.com/ubuntu/pool/main/l/linux-firmware-intel-graphics/linux-firmware-intel-graphics_{version}_all.deb",
+  "archive": "linux-firmware-intel-graphics_20260319.git217ca6e4-0ubuntu2.1_all.deb",
+  "sha256": "9cf43c566b7099dc18ecaf5186e192fa5f2a5d2ba492dcfca6f6674a3a70ea0e",
+  "artifact": "artifacts/intel-gpu-firmware.done",
+  "architectures": ["x64"],
+  "host-packages": {"apt": ["dpkg", "zstd"]}
+}

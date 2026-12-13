@@ -1,0 +1,19 @@
+{
+  "name": "mesa-shader-tools",
+  "version": "25.1.9",
+  "order": 138.75,
+  "source": "archive",
+  "url": "https://archive.mesa3d.org/mesa-{version}.tar.xz",
+  "archive": "mesa-25.1.9.tar.xz",
+  "artifact": "artifacts/mesa-shader-tools.done",
+  "profiles": ["gui"],
+  "build-tools": ["meson", "ninja"],
+  "dependencies": ["mako", "python-packaging"],
+  "host-packages": {
+    "apt": [
+      "llvm-19-dev", "clang-19", "libclang-19-dev", "libclc-19-dev",
+      "libclc-19", "libllvmspirvlib-19-dev", "spirv-tools-dev", "glslang-tools",
+      "libzstd-dev", "zlib1g-dev", "libexpat1-dev", "pkg-config"
+    ]
+  }
+}

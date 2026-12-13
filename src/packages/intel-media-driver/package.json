@@ -1,0 +1,14 @@
+{
+  "name": "intel-media-driver",
+  "version": "25.2.6",
+  "order": 138.5,
+  "source": "archive",
+  "url": "https://codeload.github.com/intel/media-driver/tar.gz/refs/tags/intel-media-{version}",
+  "archive": "intel-media-25.2.6.tar.gz",
+  "sha256": "ba0f124c8e08e0675725f9631b7b1b1c371944b31b7a58a62d2c99338e7ce230",
+  "artifact": "artifacts/intel-media-driver.done",
+  "architectures": ["x64"],
+  "profiles": ["gui"],
+  "host-packages": {"apt": ["cmake", "pkg-config"]},
+  "dependencies": ["intel-gmmlib", "libva", "libdrm", "libpciaccess", "libx11"]
+}
